@@ -1074,11 +1074,13 @@ func TestBackendFailuresAreNotReportedAsEmptyOrSuccessful(t *testing.T) {
 		{"DeadLetter", func(*testing.T) error { return q.DeadLetter(ctx, live) }},
 		{"ExtendVisibility", func(*testing.T) error { return q.ExtendVisibility(ctx, time.Minute, live) }},
 		{"Pop empty", func(t *testing.T) error {
+			t.Helper()
 			messages, err := q.Pop(ctx, "unknown", 1)
 			require.Nil(t, messages)
 			return err
 		}},
 		{"Pop ready", func(t *testing.T) error {
+			t.Helper()
 			messages, err := q.Pop(ctx, "jobs", 1)
 			require.Nil(t, messages)
 			return err
@@ -1086,6 +1088,7 @@ func TestBackendFailuresAreNotReportedAsEmptyOrSuccessful(t *testing.T) {
 		{"Stats", func(*testing.T) error { _, err := q.Stats(ctx, "jobs"); return err }},
 		{"Queues", func(*testing.T) error { _, err := q.Queues(ctx); return err }},
 		{"Redrive", func(t *testing.T) error {
+			t.Helper()
 			n, err := q.Redrive(ctx, "jobs", 1)
 			require.Zero(t, n)
 			return err
