@@ -255,3 +255,23 @@ go vet ./...
 Tests cover ownership boundaries, binary-safe data, duplicates and batch errors, leases, redrive, prefix isolation, concurrency, polling/cancellation, capacity reservation, exact serialized-size boundaries, byte accounting, retention deadlines, stale expiry/ID reuse, schema/policy mismatches, and idle maintenance.
 
 Miniredis does not understand Redis 7 Lua headers. Test-only client adapters strip that metadata while executing the unchanged script bodies. Real-server Lua flag handling, memory-pressure behavior, and Cluster integration are not validated by this suite.
+
+## Testing with CI services
+
+Run ordinary tests without service variables:
+
+```sh
+go test -race -count=1 -timeout=5m -v ./...
+make lint
+```
+
+The following variables configure tests only. An unset variable skips its live suite; a configured but unreachable service fails readiness. CI runs the live suites alongside the existing unit tests.
+
+```sh
+docker run --rm -d --name hc-test-redis -p 16379:6379 redis:8
+# Wait for: docker exec hc-test-redis redis-cli ping
+export REDIS_ADDR=127.0.0.1:16379
+go test -race -count=1 -timeout=5m -v ./...
+```
+
+Live suites use unique namespaces or resource names and bounded contexts. Cleanup removes only test-owned resources; shared adapter schema tables remain. To check repeatability, run the same command with `-count=2`. Container checks require Docker-capable execution or GitHub Actions.
