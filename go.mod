@@ -1,10 +1,10 @@
 module github.com/go-hypercube/hypercube-queue-redis
 
-go 1.27.1
+go 1.27.3
 
 require (
 	github.com/alicebob/miniredis/v2 v2.35.0
-	github.com/go-hypercube/go-hypercube v0.0.0-20261002222034-ef11e42e7656
+	github.com/go-hypercube/go-hypercube v0.0.0-20261226162424-ec57ce5bf5df
 	github.com/redis/go-redis/v9 v9.21.0
 	github.com/stretchr/testify v1.12.1
 )
