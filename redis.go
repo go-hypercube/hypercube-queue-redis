@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"time"
 
@@ -386,6 +387,11 @@ func (q *Queue) batch(ctx context.Context, msgs []*queue.Message, apply func(*qu
 			err = apply(msg)
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Keep the normalized native cause when it matches the caller's
+			// failure, while preserving explicit cancellation precedence.
+			if errors.Is(err, ctxErr) {
+				return err
+			}
 			return ctxErr
 		}
 		// A client can observe its I/O deadline before the context timer
@@ -495,7 +501,19 @@ func (q *Queue) run(ctx context.Context, script *redis.Script, keys []string, ar
 		return nil, ctx.Err()
 	case result := <-done:
 		if err := ctx.Err(); err != nil {
+			if err == context.DeadlineExceeded && result.err != nil {
+				return nil, errors.Join(err, result.err)
+			}
 			return nil, err
+		}
+		// Socket deadlines can fire before the context timer publishes Err.
+		// Only an elapsed caller deadline turns a native timeout into a
+		// context failure; earlier backend timeouts keep their own meaning.
+		var timeout net.Error
+		if errors.As(result.err, &timeout) && timeout.Timeout() {
+			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+				return nil, errors.Join(context.DeadlineExceeded, result.err)
+			}
 		}
 		return result.value, backendError(result.err)
 	}

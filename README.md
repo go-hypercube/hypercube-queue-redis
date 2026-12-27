@@ -183,6 +183,8 @@ if err := q.Retry(ctx, messages...); err != nil {
 
 Item errors include `queue.ErrInvalidArgument` for nil messages, `queue.ErrAlreadyExists` for duplicate pushed IDs, and `queue.ErrNotFound` for stale or already-settled deliveries. Infrastructure failures are retained as item errors too. Empty batches return nil without contacting Redis, even with an already-canceled context.
 
+Cancellation and caller deadline failures are operation-wide errors, including for batch operations. A native timeout returned after the caller’s deadline has elapsed matches `context.DeadlineExceeded` even before `ctx.Err()` updates; its native cause remains available through `errors.Is` and `errors.As`. Earlier backend timeouts and unrelated backend errors retain their original meaning.
+
 The driver observes cancellation during polling and while waiting for backend calls, even if the client's context-based socket deadlines are disabled. Use **finite socket timeouts**, preferably with `ContextTimeoutEnabled: true`, so canceled requests eventually release their resources. A submitted Redis command may still complete after cancellation: a context error is an **unknown outcome**, not evidence of rollback.
 
 `Pop` returns at most 128 messages per invocation to bound server-side Lua work. Returning fewer than `maxMessages` is allowed by the contract. `Redrive` splits larger requests into chunks of up to 128 and returns the known completed count if a later chunk fails. It uses temporary five-minute request receipts to avoid moving extra messages if go-redis replays a chunk after a lost response; configure client retry/I/O budgets shorter than that retention window.

@@ -14,6 +14,7 @@ import (
 	"github.com/alicebob/miniredis/v2/server"
 	"github.com/go-hypercube/go-hypercube/queue"
 	redisqueue "github.com/go-hypercube/hypercube-queue-redis"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -986,60 +987,96 @@ func TestCapacityMaintenanceValidatesIntervalAndReturnsContextErrors(t *testing.
 	require.ErrorIs(t, f.q.RunMaintenance(deadline, 10*time.Millisecond), context.DeadlineExceeded)
 }
 
+// maintenanceScriptClient scripts maintenance results and exposes synchronization signals.
+type maintenanceScriptClient struct {
+	// UniversalClient supplies unused client methods.
+	redis.UniversalClient
+	// eval runs synchronously inside each script invocation.
+	eval func(context.Context) *redis.Cmd
+}
+
+// EvalSha returns one controlled script result without SDK retries or socket timing.
+func (c *maintenanceScriptClient) EvalSha(ctx context.Context, _ string, _ []string, _ ...any) *redis.Cmd {
+	return c.eval(ctx)
+}
+
+// TestCapacityMaintenanceReturnsDirectInitialAndPeriodicBackendFailures gates failures after the initial sweep.
 func TestCapacityMaintenanceReturnsDirectInitialAndPeriodicBackendFailures(t *testing.T) {
 	for _, stage := range []string{"initial", "periodic"} {
 		t.Run(stage, func(t *testing.T) {
-			f := newTestQueue(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			marker := "injected maintenance backend failure"
-			if stage == "initial" {
-				f.server.SetError("ERR " + marker)
-			}
-			t.Cleanup(func() { f.server.SetError("") })
-			done := make(chan error, 1)
-			go func() { done <- f.q.RunMaintenance(ctx, 10*time.Millisecond) }()
-			if stage == "periodic" {
-				require.Eventually(t, func() bool { return len(f.server.Keys()) > 0 }, time.Second, 5*time.Millisecond, "initial prune should persist the prefix policy")
-				select {
-				case err := <-done:
-					t.Fatalf("maintenance stopped before backend failure: %v", err)
-				default:
+			initial, failing, release, returned := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var calls atomic.Int64
+			cause := errors.New("injected maintenance backend failure")
+			client := &maintenanceScriptClient{eval: func(ctx context.Context) *redis.Cmd {
+				result := redis.NewCmd(ctx)
+				if calls.Add(1) == 1 && stage == "periodic" {
+					result.SetVal([]any{"0", []any{}})
+					close(initial)
+					return result
 				}
-				f.server.SetError("ERR " + marker)
+				defer close(returned)
+				close(failing)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				result.SetErr(cause)
+				return result
+			}}
+			q := redisqueue.New(client)
+			done, joined := make(chan error, 1), make(chan struct{})
+			go func() { defer close(joined); done <- q.RunMaintenance(ctx, time.Millisecond) }()
+			var releaseOnce sync.Once
+			defer func() { cancel(); releaseOnce.Do(func() { close(release) }); <-joined; <-returned }()
+			if stage == "periodic" {
+				select {
+				case <-initial:
+				case <-ctx.Done():
+					t.Fatal("initial sweep did not complete")
+				}
+			}
+			select {
+			case <-failing:
+			case <-ctx.Done():
+				t.Fatal("maintenance did not reach the scripted failure")
 			}
 			select {
 			case err := <-done:
-				require.ErrorContains(t, err, marker)
+				t.Fatalf("maintenance stopped before backend failure: %v", err)
+			default:
+			}
+			releaseOnce.Do(func() { close(release) })
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, cause)
 				require.NotErrorIs(t, err, context.DeadlineExceeded)
 				var batch *queue.BatchError
-				require.False(t, errors.As(err, &batch), "maintenance errors are direct, not per-item BatchErrors")
-			case <-time.After(2 * time.Second):
+				require.False(t, errors.As(err, &batch), "maintenance errors are direct")
+			case <-ctx.Done():
 				t.Fatal("maintenance hid a backend failure or kept retrying")
 			}
 		})
 	}
 }
 
+// TestCapacityMaintenanceCancellationInterruptsActiveBackendWait releases and joins both test-owned waits.
 func TestCapacityMaintenanceCancellationInterruptsActiveBackendWait(t *testing.T) {
-	f := newTestQueue(t)
-	started, resume := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	f.server.Server().SetPreHook(func(_ *server.Peer, command string, _ ...string) bool {
-		if strings.HasPrefix(strings.ToUpper(command), "EVAL") {
-			once.Do(func() { close(started) })
-			<-resume
-		}
-		return false
-	})
-	defer func() {
-		close(resume)
-		f.server.Server().SetPreHook(nil)
-	}()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- f.q.RunMaintenance(ctx, 10*time.Millisecond) }()
+	started, resume, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	client := &maintenanceScriptClient{eval: func(ctx context.Context) *redis.Cmd {
+		defer close(returned)
+		close(started)
+		<-resume
+		result := redis.NewCmd(ctx)
+		result.SetVal([]any{"0", []any{}})
+		return result
+	}}
+	q := redisqueue.New(client)
+	ctx, cancel := context.WithCancel(t.Context())
+	done, joined := make(chan error, 1), make(chan struct{})
+	go func() { defer close(joined); done <- q.RunMaintenance(ctx, time.Hour) }()
+	defer func() { cancel(); close(resume); <-joined; <-returned }()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
